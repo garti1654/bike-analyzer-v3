@@ -99,6 +99,7 @@ func runAnalyze(args []string, stdout, stderr io.Writer, deps appDeps) int {
 		count      int
 		subject    string
 		seed       int64
+		minBikes   int
 		savePath   string
 		inputPath  string
 		reportPath string
@@ -108,6 +109,7 @@ func runAnalyze(args []string, stdout, stderr io.Writer, deps appDeps) int {
 	fs.IntVar(&count, "count", 0, "кількість станцій для online (обов'язково, від 5 до 100)")
 	fs.StringVar(&subject, "subject", "", "назва міста для online (обов'язково, 1..100 символів)")
 	fs.Int64Var(&seed, "seed", 0, "фіксований seed для online (необов'язково)")
+	fs.IntVar(&minBikes, "min", 0, "мінімальний поріг велосипедів для збереження у JSON: зберігаються станції > min")
 	fs.StringVar(&savePath, "save", "", "шлях нового JSON-файла для збереження (лише online; перезапис заборонено)")
 	fs.StringVar(&inputPath, "input", defaultInputPath, "вхідний JSON-файл для offline (типово dataset.json)")
 	fs.StringVar(&reportPath, "report", "", "шлях нового HTML-файла звіту (необов'язково; перезапис заборонено)")
@@ -145,7 +147,7 @@ func runAnalyze(args []string, stdout, stderr io.Writer, deps appDeps) int {
 
 	switch mode {
 	case "online":
-		return runOnline(provided, count, subject, seed, savePath, reportPath, stdout, stderr, deps)
+		return runOnline(provided, count, subject, seed, minBikes, savePath, reportPath, stdout, stderr, deps)
 	case "offline":
 		return runOffline(provided, inputPath, reportPath, stdout, stderr, deps)
 	default:
@@ -159,6 +161,7 @@ func runOnline(
 	count int,
 	subject string,
 	seed int64,
+	minBikes int,
 	savePath string,
 	reportPath string,
 	stdout, stderr io.Writer,
@@ -175,6 +178,11 @@ func runOnline(
 	if count < analyzer.MinStations || count > analyzer.MaxStations {
 		fmt.Fprintf(stderr, "Помилка: --count має бути в межах від %d до %d (отримано %d)\n",
 			analyzer.MinStations, analyzer.MaxStations, count)
+		return exitUsageError
+	}
+	if provided["min"] && (minBikes < analyzer.MinBikes || minBikes >= analyzer.MaxBikes) {
+		fmt.Fprintf(stderr, "Помилка: --min має бути в межах від %d до %d (отримано %d)\n",
+			analyzer.MinBikes, analyzer.MaxBikes-1, minBikes)
 		return exitUsageError
 	}
 	cleanedSubject := strings.TrimSpace(subject)
@@ -213,7 +221,22 @@ func runOnline(
 	// Попередня підготовка обох файлів у пам'яті до будь-якого запису на диск.
 	var jsonBytes []byte
 	if provided["save"] {
-		doc := storage.BuildDocument(network, collectedAt, provided["seed"], seed)
+		networkToSave := network
+		if provided["min"] {
+			filtered := make([]int, 0, len(rawValues))
+			for _, v := range rawValues {
+				if v > minBikes {
+					filtered = append(filtered, v)
+				}
+			}
+			networkToSave, err = analyzer.NewStationNetwork(cleanedSubject, filtered)
+			if err != nil {
+				fmt.Fprintf(stderr, "Помилка фільтрації для збереження JSON (--min %d): %v\n", minBikes, err)
+				return exitDataError
+			}
+		}
+
+		doc := storage.BuildDocument(networkToSave, collectedAt, provided["seed"], seed)
 		jsonBytes, err = storage.MarshalDocument(doc)
 		if err != nil {
 			fmt.Fprintf(stderr, "Помилка підготовки JSON: %v\n", err)
@@ -278,7 +301,7 @@ func runOffline(
 	deps appDeps,
 ) int {
 	// У режимі offline заборонені параметри генератора та збереження JSON.
-	for _, forbidden := range []string{"count", "subject", "seed", "save"} {
+	for _, forbidden := range []string{"count", "subject", "seed", "save", "min"} {
 		if provided[forbidden] {
 			fmt.Fprintf(stderr, "Помилка: прапорець --%s заборонений у режимі offline\n", forbidden)
 			return exitUsageError
@@ -410,13 +433,13 @@ func printAnalyzeHelp(w io.Writer) {
 Режими роботи (--mode):
   online   (типовий) Генерація нового набору даних через навчальний генератор.
            Обов'язкові: --count (5..100), --subject.
-           Необов'язкові: --seed, --save PATH, --report PATH. Заборонений: --input.
+           Необов'язкові: --seed, --min, --save PATH, --report PATH. Заборонений: --input.
   offline  Читання збереженого JSON-набору з диска без виклику генератора.
            Необов'язкові: --input PATH (типово dataset.json у поточному каталозі), --report PATH.
-           Заборонені: --count, --subject, --seed, --save.
+           Заборонені: --count, --subject, --seed, --min, --save.
 
 Правила безпеки файлів:
-  - Наявні файли ніколи не перезаписуються (створення виконується з прапорцем O_EXCL).
-  - Батьківські каталоги автоматично не створюються.
+- Наявні файли ніколи не перезаписуються (створення виконується з прапорцем O_EXCL).
+- Батьківські каталоги автоматично не створюються.
 `)
 }
